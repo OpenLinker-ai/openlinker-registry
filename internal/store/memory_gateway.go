@@ -4,6 +4,7 @@ import (
 	"context"
 	"slices"
 	"sort"
+	"strings"
 	"time"
 
 	"github.com/OpenLinker-ai/openlinker-registry/internal/model"
@@ -163,4 +164,120 @@ func (m *Memory) SetGatewayProjection(_ context.Context, consumer string, projec
 	m.gw().byConsumer[consumer] = g
 	m.appendAudit(audit)
 	return nil
+}
+
+func mergeRoles(dst, src map[string]model.Role) int {
+	merged := 0
+	for ns, role := range src {
+		if have, ok := dst[ns]; ok {
+			merged++
+			if role.Rank() <= have.Rank() {
+				continue
+			}
+		}
+		dst[ns] = role
+	}
+	return merged
+}
+
+func (m *Memory) SetGatewayToken(_ context.Context, consumer, tokenID string, audit model.AuditEvent) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st := m.gw()
+	g, ok := st.byConsumer[consumer]
+	if !ok {
+		return model.ErrNotFound
+	}
+	if _, ok := m.tokens[tokenID]; !ok {
+		return model.ErrNotFound
+	}
+	if g.TokenID == tokenID {
+		return nil
+	}
+	for _, other := range st.byConsumer {
+		if other.TokenID == tokenID {
+			return conflict("gateway_token_bound", "token is already a gateway")
+		}
+	}
+	oldSubject, newSubject := "token:"+g.TokenID, "token:"+tokenID
+	if old := m.roles[oldSubject]; len(old) > 0 {
+		if m.roles[newSubject] == nil {
+			m.roles[newSubject] = map[string]model.Role{}
+		}
+		mergeRoles(m.roles[newSubject], old)
+		delete(m.roles, oldSubject)
+	}
+	g.TokenID = tokenID
+	st.byConsumer[consumer] = g
+	m.appendAudit(audit)
+	return nil
+}
+
+func (m *Memory) MoveGatewaySubjects(_ context.Context, from, to string, dryRun bool, audit model.AuditEvent) (model.SubjectMove, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := model.SubjectMove{From: from, To: to, DryRun: dryRun, Conflicts: []string{}}
+	if _, ok := m.gw().byConsumer[to]; !ok {
+		return out, model.ErrNotFound
+	}
+	fromPrefix, toPrefix := "openlinker:"+from+":", "openlinker:"+to+":"
+	rename := func(subject string) (string, bool) {
+		rest, ok := strings.CutPrefix(subject, fromPrefix)
+		return toPrefix + rest, ok
+	}
+	owners := map[string]bool{}
+	for _, ns := range m.ns {
+		if ns.OpenLinkerSubject != "" {
+			owners[ns.OpenLinkerSubject] = true
+		}
+	}
+	for subject, roles := range m.roles {
+		next, ok := rename(subject)
+		if !ok {
+			continue
+		}
+		out.Roles += len(roles)
+		for ns := range roles {
+			if _, have := m.roles[next][ns]; have {
+				out.Merged++
+			}
+		}
+	}
+	for _, ns := range m.ns {
+		next, ok := rename(ns.OpenLinkerSubject)
+		if !ok {
+			continue
+		}
+		out.Namespaces++
+		if owners[next] {
+			out.Conflicts = append(out.Conflicts, ns.Name)
+		}
+	}
+	sort.Strings(out.Conflicts)
+	if dryRun {
+		return out, nil
+	}
+	if len(out.Conflicts) > 0 {
+		return out, conflict("subject_conflict", "a user already owns an ai.openlinker namespace under the target consumer")
+	}
+	for subject, roles := range m.roles {
+		next, ok := rename(subject)
+		if !ok {
+			continue
+		}
+		if m.roles[next] == nil {
+			m.roles[next] = map[string]model.Role{}
+		}
+		mergeRoles(m.roles[next], roles)
+		delete(m.roles, subject)
+	}
+	for name, ns := range m.ns {
+		if next, ok := rename(ns.OpenLinkerSubject); ok {
+			ns.OpenLinkerSubject = next
+			m.ns[name] = ns
+		}
+	}
+	audit.Details = out.AuditDetails()
+	m.appendAudit(audit)
+	return out, nil
 }

@@ -109,6 +109,16 @@ curl -sS -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
 （按收录时记录的仓库数字 ID 校验）；旧地址 308 跳转并永久保留。接口细节见英文 README 的
 “Review, reports and claims”。
 
+## 网关的 consumer 名是用户身份的一部分
+
+经网关来的用户在 Registry 里是 `openlinker:<consumer>:<sub>`，授给该主体的角色和该用户领取的 `ai.openlinker.*`
+命名空间都属于这个 consumer。同一个 Core 换用新的 consumer 登记，所有用户就成了另一个人，原有角色不再生效且不报错。
+所以要换令牌时保留 consumer：`PATCH /v1/admin/gateways/{consumer}` 带 `{"token_id":"<id>"}`，原令牌上的角色随之迁到新令牌；
+网关配置换成新令牌后再吊销旧令牌。已经换过 consumer 的部署用 `POST /v1/admin/gateways/{to}/move-subjects`
+（`{"from":"<旧 consumer>","dry_run":true}` 先预览）把 `openlinker:<from>:*` 的角色和命名空间所有者迁到 `<to>`；
+用户在 `<to>` 下已有 `ai.openlinker.*` 命名空间时整次迁移以 `409 subject_conflict` 拒绝。投影条目不受影响。
+细节见英文 README 的 “The consumer name is part of every user's identity”。
+
 ## 未包含
 
 Registry 自身的 GitHub 登录、经网关的组织命名空间、GitHub Actions OIDC、

@@ -23,6 +23,7 @@ func (s *Server) gatewayRoutes(m *http.ServeMux) {
 	m.HandleFunc("POST /v1/admin/gateways", s.admin(s.createGateway))
 	m.HandleFunc("POST /v1/admin/gateways/{consumer}/keys", s.admin(s.addGatewayKey))
 	m.HandleFunc("POST /v1/admin/gateways/{consumer}/keys/{kid}/revoke", s.admin(s.revokeGatewayKey))
+	m.HandleFunc("POST /v1/admin/gateways/{consumer}/move-subjects", s.admin(s.moveGatewaySubjects))
 }
 
 func assertionError() *registry.Error {
@@ -130,23 +131,14 @@ func (s *Server) createGateway(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	tok, err := s.Svc.Store.GetToken(r.Context(), req.TokenID)
-	if errors.Is(err, model.ErrNotFound) {
-		writeError(w, &registry.Error{Status: 422, Code: "token_not_found", Msg: "unknown token"})
-		return
-	}
-	if err != nil {
+	if err := s.checkGatewayToken(r.Context(), req.TokenID); err != nil {
 		s.fail(w, r, err)
-		return
-	}
-	if tok.RevokedAt != nil || slices.Contains(tok.Scopes, auth.ScopeAdmin) || !slices.Contains(tok.Scopes, auth.ScopeRead) {
-		writeError(w, &registry.Error{Status: 422, Code: "token_invalid", Msg: "a gateway token must be active, carry skills:read and not be an admin token"})
 		return
 	}
 	ids := slices.Clone(req.Identities)
 	slices.Sort(ids)
 	ids = slices.Compact(ids)
-	err = s.Svc.Store.CreateGateway(r.Context(), model.Gateway{Consumer: req.Consumer, TokenID: req.TokenID, Identities: ids},
+	err := s.Svc.Store.CreateGateway(r.Context(), model.Gateway{Consumer: req.Consumer, TokenID: req.TokenID, Identities: ids},
 		model.AuditEvent{Actor: principal(r).Subject, Action: "gateway.create", Target: req.Consumer,
 			Details: map[string]any{"token": "token:" + req.TokenID, "identities": ids}})
 	if errors.Is(err, model.ErrNotFound) {
@@ -158,6 +150,44 @@ func (s *Server) createGateway(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{"consumer": req.Consumer, "token_id": req.TokenID, "identities": ids})
+}
+
+func (s *Server) checkGatewayToken(ctx context.Context, tokenID string) error {
+	tok, err := s.Svc.Store.GetToken(ctx, tokenID)
+	if errors.Is(err, model.ErrNotFound) {
+		return &registry.Error{Status: 422, Code: "token_not_found", Msg: "unknown token"}
+	}
+	if err != nil {
+		return err
+	}
+	if tok.RevokedAt != nil || slices.Contains(tok.Scopes, auth.ScopeAdmin) || !slices.Contains(tok.Scopes, auth.ScopeRead) {
+		return &registry.Error{Status: 422, Code: "token_invalid", Msg: "a gateway token must be active, carry skills:read and not be an admin token"}
+	}
+	return nil
+}
+
+func (s *Server) moveGatewaySubjects(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		From   string `json:"from"`
+		DryRun bool   `json:"dry_run"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	to := r.PathValue("consumer")
+	if !auth.ValidConsumer(req.From) || req.From == to {
+		s.fail(w, r, &registry.Error{Status: 422, Code: "consumer_invalid", Msg: "from must be another gateway consumer name"})
+		return
+	}
+	out, err := s.Svc.Store.MoveGatewaySubjects(r.Context(), req.From, to, req.DryRun, model.AuditEvent{Actor: principal(r).Subject,
+		Action: "gateway.move_subjects", Target: to})
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"from": out.From, "to": out.To, "dry_run": out.DryRun, "roles": out.Roles,
+		"merged": out.Merged, "namespaces": out.Namespaces, "conflicts": out.Conflicts})
 }
 
 func (s *Server) listGateways(w http.ResponseWriter, r *http.Request) {

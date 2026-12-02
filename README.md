@@ -247,6 +247,45 @@ curl -sS -H "Authorization: Bearer $ADMIN" -H 'Content-Type: application/json' \
 `POST /v1/admin/gateways/{consumer}/keys/{kid}/revoke` revokes one key. Several
 keys can be active at once, for rotation.
 
+### The consumer name is part of every user's identity
+
+A user who arrives through a gateway is `openlinker:<consumer>:<sub>`: grants
+to that subject, and the `ai.openlinker.*` namespace the user claimed, belong
+to that consumer. Registering the same Core under a new consumer therefore
+signs every user in as someone else, and their earlier roles stop applying
+without any error. Keep the consumer name and change what it is bound to
+instead:
+
+- **New token** (for example one that adds `skills:write`):
+  `PATCH /v1/admin/gateways/{consumer}` with `{"token_id":"<id>"}`. The token is
+  checked as at creation (active, `skills:read`, not `admin`, not bound to
+  another gateway). Roles granted to the old `token:<id>` move to the new
+  token, keeping the higher one where both hold a role. From then on the old
+  token is an ordinary token: switch the gateway's configuration to the new
+  token, then revoke the old one (`POST /v1/admin/tokens/{id}/revoke`).
+- **New signing key:** add it next to the old key and revoke the old key later.
+
+When a deployment has already switched to another consumer,
+`POST /v1/admin/gateways/{to}/move-subjects` with
+`{"from":"<old consumer>","dry_run":true}` reports what would move:
+
+```json
+{"from":"core","to":"core-catalog","dry_run":true,"roles":4,"merged":1,"namespaces":1,"conflicts":[]}
+```
+
+Without `dry_run` it rewrites, in one transaction, every role of an
+`openlinker:<from>:<sub>` subject to `openlinker:<to>:<sub>` (where both hold a
+role in the same namespace the higher one stays; `merged` counts these) and
+the owner of every `ai.openlinker.*` namespace claimed under `<from>`. The old
+subjects keep nothing. When a user already owns an `ai.openlinker.*`
+namespace under `<to>`, that is a conflict (`conflicts` lists the namespaces
+that would move): the move is refused with `409 subject_conflict` until an
+administrator resolves it. Running it again moves nothing. `<to>` must be a
+registered gateway; `<from>` need not be. The move only renames subjects, so
+it is right only when both consumers vouch for the same user ids (the same
+Core). It does not touch projected entries, which stay managed by the gateway
+that projected them, `github:<id>` grants, or the audit log.
+
 The gateway sends its own token in `Authorization` and, for a signed-in user,
 `OpenLinker-User-Assertion: <JWS>` (compact, `alg` `EdDSA`, `typ`
 `openlinker-user-assertion+jwt`, `kid`) with these claims:
