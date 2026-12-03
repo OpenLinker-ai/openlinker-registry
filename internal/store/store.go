@@ -119,6 +119,8 @@ type Store interface {
 	SkillRedirect(ctx context.Context, namespace, name string) (model.Skill, error)
 
 	SetGatewayProjection(ctx context.Context, consumer string, projection bool, audit model.AuditEvent) error
+	SetGatewayToken(ctx context.Context, consumer, tokenID string, audit model.AuditEvent) error
+	MoveGatewaySubjects(ctx context.Context, from, to string, dryRun bool, audit model.AuditEvent) (model.SubjectMove, error)
 	ProjectionNamespace(ctx context.Context, owner string, candidates []string, create bool, audit model.AuditEvent) (model.Namespace, error)
 	ApplySkillProjection(ctx context.Context, p model.Projection, audit model.AuditEvent) (model.ProjectionResult, error)
 	ApplyMCPProjection(ctx context.Context, p model.Projection, audit model.AuditEvent) (model.ProjectionResult, error)

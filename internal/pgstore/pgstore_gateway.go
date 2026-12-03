@@ -2,6 +2,7 @@ package pgstore
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	"github.com/OpenLinker-ai/openlinker-registry/internal/model"
@@ -106,4 +107,99 @@ func (s *Store) SetGatewayProjection(ctx context.Context, consumer string, proje
 		}
 		return err
 	})
+}
+
+const roleRank = `CASE %s WHEN 'owner' THEN 3 WHEN 'publisher' THEN 2 ELSE 1 END`
+
+func moveRoles(ctx context.Context, tx pgx.Tx, fromPrefix, toPrefix string, exact bool) error {
+	match, target := `left(r.subject, length($1)) = $1`, `$2 || substr(r.subject, length($1) + 1)`
+	if exact {
+		match, target = `r.subject = $1`, `$2`
+	}
+	if _, err := tx.Exec(ctx, `UPDATE namespace_roles t SET role = r.role FROM namespace_roles r
+		WHERE `+match+` AND t.namespace_id = r.namespace_id AND t.subject = `+target+`
+		AND `+fmt.Sprintf(roleRank, "r.role")+` > `+fmt.Sprintf(roleRank, "t.role"), fromPrefix, toPrefix); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(ctx, `DELETE FROM namespace_roles r WHERE `+match+`
+		AND EXISTS (SELECT 1 FROM namespace_roles t WHERE t.namespace_id = r.namespace_id AND t.subject = `+target+`)`, fromPrefix, toPrefix); err != nil {
+		return err
+	}
+	_, err := tx.Exec(ctx, `UPDATE namespace_roles r SET subject = `+target+` WHERE `+match, fromPrefix, toPrefix)
+	return err
+}
+
+func (s *Store) SetGatewayToken(ctx context.Context, consumer, tokenID string, audit model.AuditEvent) error {
+	return s.inTx(ctx, audit, func(tx pgx.Tx) error {
+		var old string
+		if err := tx.QueryRow(ctx, `SELECT token_id FROM gateways WHERE consumer = $1 FOR UPDATE`, consumer).Scan(&old); err != nil {
+			return notFound(err)
+		}
+		if old == tokenID {
+			return nil
+		}
+		_, err := tx.Exec(ctx, `UPDATE gateways SET token_id = $2 WHERE consumer = $1`, consumer, tokenID)
+		if _, ok := uniqueViolation(err); ok {
+			return conflict("gateway_token_bound", "token is already a gateway")
+		}
+		if foreignKeyViolation(err) {
+			return model.ErrNotFound
+		}
+		if err != nil {
+			return err
+		}
+		return moveRoles(ctx, tx, "token:"+old, "token:"+tokenID, true)
+	})
+}
+
+func (s *Store) MoveGatewaySubjects(ctx context.Context, from, to string, dryRun bool, audit model.AuditEvent) (model.SubjectMove, error) {
+	out := model.SubjectMove{From: from, To: to, DryRun: dryRun, Conflicts: []string{}}
+	fromPrefix, toPrefix := "openlinker:"+from+":", "openlinker:"+to+":"
+	err := pgx.BeginFunc(ctx, s.pool, func(tx pgx.Tx) error {
+		out.Roles, out.Merged, out.Namespaces, out.Conflicts = 0, 0, 0, []string{}
+		if err := tx.QueryRow(ctx, `SELECT 1 FROM gateways WHERE consumer = $1 FOR SHARE`, to).Scan(new(int)); err != nil {
+			return notFound(err)
+		}
+		if !dryRun {
+			if _, err := tx.Exec(ctx, `LOCK TABLE namespaces, namespace_roles IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+				return err
+			}
+		}
+		if err := tx.QueryRow(ctx, `SELECT count(*), count(*) FILTER (WHERE EXISTS (SELECT 1 FROM namespace_roles t
+			WHERE t.namespace_id = r.namespace_id AND t.subject = $2 || substr(r.subject, length($1) + 1)))
+			FROM namespace_roles r WHERE left(r.subject, length($1)) = $1`, fromPrefix, toPrefix).Scan(&out.Roles, &out.Merged); err != nil {
+			return err
+		}
+		if err := tx.QueryRow(ctx, `SELECT count(*) FROM namespaces WHERE left(openlinker_subject, length($1)) = $1`, fromPrefix).
+			Scan(&out.Namespaces); err != nil {
+			return err
+		}
+		rows, err := tx.Query(ctx, `SELECT n.name FROM namespaces n WHERE left(n.openlinker_subject, length($1)) = $1
+			AND EXISTS (SELECT 1 FROM namespaces o WHERE o.openlinker_subject = $2 || substr(n.openlinker_subject, length($1) + 1))
+			ORDER BY n.name`, fromPrefix, toPrefix)
+		if err != nil {
+			return err
+		}
+		names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+		if err != nil {
+			return err
+		}
+		out.Conflicts = append(out.Conflicts, names...)
+		if dryRun {
+			return nil
+		}
+		if len(out.Conflicts) > 0 {
+			return conflict("subject_conflict", "a user already owns an ai.openlinker namespace under the target consumer")
+		}
+		if err := moveRoles(ctx, tx, fromPrefix, toPrefix, false); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(ctx, `UPDATE namespaces SET openlinker_subject = $2 || substr(openlinker_subject, length($1) + 1)
+			WHERE left(openlinker_subject, length($1)) = $1`, fromPrefix, toPrefix); err != nil {
+			return err
+		}
+		audit.Details = out.AuditDetails()
+		return insertAudit(ctx, tx, audit)
+	})
+	return out, err
 }

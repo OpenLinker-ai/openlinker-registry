@@ -4,6 +4,15 @@ The registry has its own version numbers; see [RELEASE.md](./RELEASE.md).
 
 ## Unreleased
 
+- Gateway identity: `PATCH /v1/admin/gateways/{consumer}` also takes
+  `token_id`, binding the gateway to another token (roles of the old token
+  move to the new one), so a deployment can add `skills:write` without
+  registering a new consumer, which would change every user's
+  `openlinker:<consumer>:<sub>` identity. `POST
+  /v1/admin/gateways/{to}/move-subjects` (`{"from", "dry_run"}`) moves the
+  roles and claimed `ai.openlinker.*` namespaces of `openlinker:<from>:*` to
+  `openlinker:<to>:*` for deployments that already switched consumer; a
+  namespace owner collision refuses the move (`409 subject_conflict`).
 - Projection (OpenLinker Core migration, R6): gateways marked `projection`
   (`PATCH /v1/admin/gateways/{consumer}`) may, with a user assertion carrying
   the new `project` action, ingest Core bundles as hidden immutable versions

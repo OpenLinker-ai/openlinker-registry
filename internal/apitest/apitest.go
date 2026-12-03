@@ -230,6 +230,7 @@ func Run(t *testing.T, newStore func(t *testing.T) store.Store) {
 	t.Run("built-in pages", func(t *testing.T) { runUI(t, newStore) })
 	t.Run("hardening", func(t *testing.T) { runHardening(t, newStore) })
 	t.Run("gateway assertions", func(t *testing.T) { runGateway(t, newStore) })
+	t.Run("gateway identity", func(t *testing.T) { runGatewayIdentity(t, newStore) })
 	t.Run("review queue", func(t *testing.T) { runReview(t, newStore) })
 	t.Run("claims", func(t *testing.T) { runClaims(t, newStore) })
 	t.Run("projection", func(t *testing.T) { runProjection(t, newStore) })

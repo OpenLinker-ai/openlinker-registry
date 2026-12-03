@@ -175,23 +175,41 @@ func (s *Server) projectNamespaces(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) patchGateway(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Projection *bool `json:"projection"`
+		Projection *bool   `json:"projection"`
+		TokenID    *string `json:"token_id"`
 	}
 	if err := decodeJSON(w, r, &req); err != nil {
 		s.fail(w, r, err)
 		return
 	}
-	if req.Projection == nil {
+	if req.Projection == nil && req.TokenID == nil {
 		s.fail(w, r, &registry.Error{Status: http.StatusUnprocessableEntity, Code: "patch_empty", Msg: "nothing to change"})
 		return
 	}
 	consumer := r.PathValue("consumer")
-	if err := s.Svc.Store.SetGatewayProjection(r.Context(), consumer, *req.Projection, model.AuditEvent{Actor: principal(r).Subject,
-		Action: "gateway.projection", Target: consumer, Details: map[string]any{"projection": *req.Projection}}); err != nil {
-		s.fail(w, r, err)
-		return
+	actor := principal(r).Subject
+	out := map[string]any{"consumer": consumer}
+	if req.TokenID != nil {
+		if err := s.checkGatewayToken(r.Context(), *req.TokenID); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		if err := s.Svc.Store.SetGatewayToken(r.Context(), consumer, *req.TokenID, model.AuditEvent{Actor: actor,
+			Action: "gateway.token", Target: consumer, Details: map[string]any{"token": "token:" + *req.TokenID}}); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		out["token_id"] = *req.TokenID
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"consumer": consumer, "projection": *req.Projection})
+	if req.Projection != nil {
+		if err := s.Svc.Store.SetGatewayProjection(r.Context(), consumer, *req.Projection, model.AuditEvent{Actor: actor,
+			Action: "gateway.projection", Target: consumer, Details: map[string]any{"projection": *req.Projection}}); err != nil {
+			s.fail(w, r, err)
+			return
+		}
+		out["projection"] = *req.Projection
+	}
+	writeJSON(w, http.StatusOK, out)
 }
 
 func (s *Server) projectionState(mcp bool) http.HandlerFunc {
